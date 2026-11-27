@@ -2,6 +2,7 @@ import KernProcessor from './KernProcessor';
 import UnicodeLayoutEngine from './UnicodeLayoutEngine';
 import GlyphRun from './GlyphRun';
 import GlyphPosition from './GlyphPosition';
+import LayoutCache from './LayoutCache';
 import * as Script from './Script';
 import AATLayoutEngine from '../aat/AATLayoutEngine';
 import OTLayoutEngine from '../opentype/OTLayoutEngine';
@@ -11,6 +12,10 @@ export default class LayoutEngine {
     this.font = font;
     this.unicodeLayoutEngine = null;
     this.kernProcessor = null;
+    this.layoutCache = new LayoutCache();
+    // Set while shaping a cache template, so the recursive layout() call
+    // takes the normal pipeline instead of re-entering the cache.
+    this.shapingCacheUnit = false;
 
     // Choose an advanced layout engine. We try the AAT morx table first since more
     // scripts are currently supported because the shaping logic is built into the font.
@@ -35,6 +40,34 @@ export default class LayoutEngine {
       // Attempt to detect the script from the string if not provided.
       if (script == null) {
         script = Script.forString(string);
+      }
+      // Cacheable fast path: a string that is one short unit repeated. The
+      // cache shapes a single unit through the full pipeline below and
+      // replays it, so reordered glyphs, zero-width mark offsets and
+      // advances all match the result of shaping the whole string. AAT
+      // morx shaping and non-default directions take the normal path.
+      direction = direction || Script.direction(script);
+      if (
+        direction === 'ltr' &&
+        !this.shapingCacheUnit &&
+        this.engine &&
+        typeof this.engine.setup === 'function'
+      ) {
+        let cached = this.layoutCache.get(
+          string,
+          (unit) => {
+            this.shapingCacheUnit = true;
+            try {
+              return this.layout(unit, features, script, language, direction);
+            } finally {
+              this.shapingCacheUnit = false;
+            }
+          },
+          { features, script, language, direction },
+        );
+        if (cached) {
+          return cached;
+        }
       }
 
       var glyphs = this.font.glyphsForString(string);
